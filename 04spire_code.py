@@ -49,12 +49,12 @@ def get_raw_seq_feature(config, total_feature_dict, is_training=True):
     total_feature_dict, all_mask, all_types = col_attn(config, all_mask, all_types, global_order, total_feature_dict, is_training=is_training)
     # 2-4. Query attn
     total_feature_dict = query_cross_attn(config, all_mask, all_types, total_feature_dict, cand_carrier_type, is_training=is_training)
-    # 2-5. Token FFN
-    total_feature_dict = token_wise_ffn(config, total_feature_dict, cand_carrier_type, is_training=is_training)
+    # 2-5. Token Enhancing
+    total_feature_dict = token_enhancing(config, total_feature_dict, is_training=is_training)
 
     # 3. Final Rep
     with tf.variable_scope('Final_Rep', reuse=tf.AUTO_REUSE):
-        projected_tokens = row_dense(inputs=total_feature_dict["query_tokens"], num_columns=6, output_dim=64, use_bias=True, scope='final_token_proj')  # (B, 8, 64)
+        projected_tokens = row_dense(inputs=total_feature_dict["enhanced_tokens"], num_columns=14, output_dim=64, use_bias=True, scope='final_token_proj')  # (B, 14, 64)
         pooled = tf.reduce_mean(projected_tokens, axis=1, name='mean_pool')  # (B, 64)
         raw_seq_emb = KaiLayerNorm(pooled, begin_norm_axis=-1, begin_params_axis=-1, scope='Output_LayerNorm')  # (B, 64)
     total_feature_dict["raw_seq_emb"] = raw_seq_emb
@@ -256,26 +256,15 @@ def pdrm(config, total_feature_dict, is_training=True):
         total_feature_dict['user_features'] = u
         batch_size = tf.shape(u)[0]
     
-    # 2. Generate the personalized seq_type_table
+    # 2. Learn static sequence-type embeddings for live-stream and short-video.
+    # No personalized weight-generation module is required by SPIRE.
     type_emb_dim = 16
-    with tf.variable_scope('PDRM', reuse=tf.AUTO_REUSE):
-        seq_type_table0 = tf.get_variable('seq_type_emb', shape=[2, type_emb_dim], initializer=tf.glorot_uniform_initializer())
-        type_emb_2 = tf.tile(
-            tf.expand_dims(seq_type_table0, 0),             # (1, 2, 16)
-            [batch_size, 1, 1]
-        )                                                  # (B, 2, 16)
-        u_expand_2 = tf.tile(
-            tf.expand_dims(u, 1),                          # (B, 1, 16)
-            [1, 2, 1]
-        )                                                  # (B, 2, 16)
-        # 2-1. Generate personalized sequence representations
-        combined = tf.concat([type_emb_2, u_expand_2], axis=-1)  # (B, 2, 32)
-        combined_h = tf.layers.dense(combined, 32, activation=tf.nn.relu, name='pdrm_fc1')  # (B, 2, 32)
-        private_seq_emb = tf.layers.dense(combined_h, type_emb_dim, name='pdrm_fc2') # (B, 2, 16)
-        # 2-2. Residual connection
-        seq_type_table = type_emb_2 + private_seq_emb  # (B, 2, 16)
+    with tf.variable_scope('Sequence_Type_Embedding', reuse=tf.AUTO_REUSE):
+        type_table = tf.get_variable('seq_type_emb', shape=[2, type_emb_dim],
+                                     initializer=tf.glorot_uniform_initializer())
+        seq_type_table = tf.tile(tf.expand_dims(type_table, 0), [batch_size, 1, 1])
 
-    # 3. Candidate item type embedding: (B, L, 16), 0=live, 1=photo
+    # 3. Candidate scenario embedding: (B, 16), 0=live, 1=photo
     is_photo = config.get_extra_param("is_photo", size=1, reversed=False, default_value=0.0)
     cand_carrier_type = tf.cast(is_photo, tf.int32) # (B, 1)
     cand_carrier_type = tf.reshape(cand_carrier_type, [-1])
@@ -332,6 +321,12 @@ def row_attn(config, live_mask, photo_mask, total_feature_dict, is_training=True
 
             # 3-2. Scaled dot-product attention scores
             attn_scores = tf.matmul(Q_, K_, transpose_b=True) * (d_head ** -0.5) # (B*L, H, 6, 6)
+            # Eq. (8): shared -> private information flow only.
+            # Rows are queries and columns are keys.
+            row_mask = tf.constant(
+                [[0.0] * 3 + [-1e9] * 3] * 3 + [[0.0] * 6] * 3,
+                dtype=attn_scores.dtype)
+            attn_scores = attn_scores + row_mask
             attn = tf.nn.softmax(attn_scores, axis=-1)
 
             # 3-3. Merge attention heads and project the output
@@ -394,7 +389,21 @@ def col_attn(config, all_mask, all_types, global_order, total_feature_dict, is_t
     total_q_len = 100 # Number of query behaviors
 
     # 2. Query tokens
-    query_indices = global_order[:, :total_q_len]
+    # global_order is ranked by descending timestamp. Select the first 50
+    # positions of each sequence, retaining padding masks for short histories.
+    order_batch = tf.tile(tf.expand_dims(tf.range(batch_size), 1), [1, seq_len])
+    ordered_types = tf.gather_nd(kv_types, tf.stack([order_batch, global_order], axis=-1))
+    ranks = tf.tile(tf.expand_dims(tf.range(seq_len), 0), [batch_size, 1])
+    query_parts = []
+    for seq_type in range(2):
+        priority = tf.where(tf.equal(ordered_types, seq_type),
+                            seq_len - ranks, tf.zeros_like(ranks))
+        _, top_positions = tf.nn.top_k(priority, k=total_q_len // 2, sorted=True)
+        query_batch = tf.tile(tf.expand_dims(tf.range(batch_size), 1),
+                              [1, total_q_len // 2])
+        query_parts.append(tf.gather_nd(global_order,
+                           tf.stack([query_batch, top_positions], axis=-1)))
+    query_indices = tf.concat(query_parts, axis=1)  # (B, 100)
     batch_indices = tf.tile(tf.expand_dims(tf.range(batch_size), axis=1), [1, total_q_len])
     gather_indices = tf.stack([batch_indices, query_indices], axis=-1)
 
@@ -518,149 +527,174 @@ def generate_query_token(total_feature_dict, is_training=True):
         token_3 = tf.layers.dense(cate_hidden, 16, activation=None, name='shared_cate_fc2')
     shared_tokens = tf.stack([token_1, token_2, token_3], axis=1)  # (B, 3, 16)
 
-    # 2. Generate private tokens
+    # 2. Generate a separate set of query tokens for each history sequence.
     seq_features = total_feature_dict['seq_features']
-    cand_type_emb = total_feature_dict["cand_type_emb"]
-    cand_feat = tf.concat([author_id, goods_id, token_3, content_id, seq_features, cand_type_emb], axis=-1)
+    seq_type_table = total_feature_dict['seq_type_table']  # (B, 2, 16)
+    cand_type_emb = total_feature_dict['cand_type_emb']    # (B, 16)
+    user_features = total_feature_dict['user_features']   # (B, 16)
+    query_list = []
     with tf.variable_scope('generate_query_token', reuse=tf.AUTO_REUSE):
-        h = tf.layers.dense(cand_feat, 128, activation=tf.nn.relu, name='fc1')
-        h = tf.layers.dense(h, 3 * 16, activation=None, name='fc2')   # (B, 48)
-        private_tokens = tf.reshape(h, [-1, 3, 16])   # (B, 3, 16)
-    
-    # concat
-    query_tokens = tf.concat([shared_tokens, private_tokens], axis=1)  # (B, 6, 16)
-    total_feature_dict["query_tokens"] = query_tokens
+        for k, seq_name in enumerate(['live', 'photo']):
+            with tf.variable_scope(seq_name, reuse=tf.AUTO_REUSE):
+                seq_emb = seq_type_table[:, k, :]
+                query_context = tf.concat([seq_emb, cand_type_emb, user_features],
+                                          axis=-1)
+                # Preserve the shared semantic base and add sequence context.
+                shared_delta = tf.layers.dense(query_context, 3 * 16,
+                                               activation=None, name='shared_context')
+                q_shared = shared_tokens + tf.reshape(shared_delta, [-1, 3, 16])
+
+                cand_feat = tf.concat([author_id, goods_id, token_3, content_id,
+                                       seq_features, query_context], axis=-1)
+                h = tf.layers.dense(cand_feat, 128, activation=tf.nn.relu, name='fc1')
+                h = tf.layers.dense(h, 3 * 16, activation=None, name='fc2')
+                q_private = tf.reshape(h, [-1, 3, 16])
+                query_list.append(tf.concat([q_shared, q_private], axis=1))
+
+    total_feature_dict["query_tokens"] = tf.stack(query_list, axis=1)  # (B, 2, 6, 16)
+
+    # Two non-sequential tokens: target scenario and user preference statistics.
+    total_feature_dict["non_seq_tokens"] = tf.stack(
+        [cand_type_emb, user_features], axis=1)  # (B, 2, 16)
     return total_feature_dict
 
-def query_cross_attn(config, all_mask, all_types, total_feature_dict, cand_carrier_type, is_training=True):
-    # 0. Inputs
-    hist_tokens = total_feature_dict["tokens"] # (B, L, 6, 16)
-    query_tokens = total_feature_dict["query_tokens"] # (B, 6, 16)
-    tokens_shape = tf.shape(hist_tokens)
-    batch_size, seq_len = tokens_shape[0], tokens_shape[1]
 
-    # 1. Parameter settings
-    num_tokens, num_shared, num_private, token_dim = 6, 3, 3, 16
-    num_heads = 2 # Number of attention heads
-    d_head = token_dim // num_heads # 8
+def spire_rms_norm(x, scope, epsilon=1e-6):
+    """RMSNorm used by the Target Attention and Token Enhancing modules."""
+    dim = x.get_shape().as_list()[-1]
+    with tf.variable_scope(scope, reuse=tf.AUTO_REUSE):
+        scale = tf.get_variable('scale', shape=[dim], dtype=x.dtype.base_dtype,
+                                initializer=tf.ones_initializer())
+        x_fp32 = tf.cast(x, tf.float32)
+        normalized = x_fp32 * tf.rsqrt(tf.reduce_mean(
+            tf.square(x_fp32), axis=-1, keepdims=True) + epsilon)
+        return tf.cast(normalized, x.dtype) * scale
 
-    # 2. Generate masks
-    # 2-1. Mask for shared tokens
-    token_mask = all_mask # (B, L), bool
-    shared_mask = tf.cast(token_mask, tf.float32)   # (B, L)
-    shared_mask = tf.tile(tf.expand_dims(shared_mask, 1), [1, num_shared, 1]) # (B, 3, L)
 
-    # 2-2. Mask for private tokens: additionally enforce type matching
-    type_match = tf.equal(all_types, tf.expand_dims(cand_carrier_type, 1)) # (B, L)
-    private_mask = tf.cast(token_mask, tf.float32) * tf.cast(type_match, tf.float32) # (B, L)
-    private_mask = tf.tile(tf.expand_dims(private_mask, 1), [1, num_private, 1]) # (B, 3, L)
+def query_cross_attn(config, all_mask, all_types, total_feature_dict,
+                     cand_carrier_type, is_training=True):
+    # Eq. (12)-(15): sequence-specific Target Attention.
+    # cand_carrier_type remains in the signature for compatibility.
+    hist_tokens = total_feature_dict["tokens"]       # (B, L, 6, 16)
+    query_tokens = total_feature_dict["query_tokens"] # (B, 2, 6, 16)
+    batch_size = tf.shape(hist_tokens)[0]
+    seq_len = tf.shape(hist_tokens)[1]
+    num_sequences, num_tokens, num_shared, token_dim = 2, 6, 3, 16
+    num_private, ffn_hidden, num_heads = 3, 64, 2
+    d_head = token_dim // num_heads
 
-    # 2-3. Concatenate masks
-    kv_mask = tf.concat([shared_mask, private_mask], axis=1)   # (B, 6, L)
-
-    # 3. cross attn
     with tf.variable_scope('Query_Cross_Attn', reuse=tf.AUTO_REUSE):
-        # 3-1. Multi-head QKV projection
-        query_norm = KaiLayerNorm(query_tokens, begin_norm_axis=-1, begin_params_axis=-1, scope="Query_Input_LayerNorm")  # (B, 6, 16)
-        hist_norm = KaiLayerNorm(hist_tokens, begin_norm_axis=-1, begin_params_axis=-1, scope="History_Input_LayerNorm")  # (B, L, 6, 16)
-        Q = tf.expand_dims(query_norm, axis=2) # (B, 6, 1, 16)
-        hist = tf.transpose(hist_norm, [0, 2, 1, 3]) # (B, 6, L, 16)
+        # Eq. (12): per-column ordinary FFN with a residual connection.
+        # Shared columns use common parameters; private columns have
+        # sequence-specific parameters, selected for each historical position.
+        with tf.variable_scope('History_FFN', reuse=tf.AUTO_REUSE):
+            h = tf.transpose(hist_tokens, [0, 2, 1, 3])  # (B, C, L, D)
 
-        Q_proj = col_dense(Q, num_tokens, token_dim, scope='Q')  # (B, 6, 1, 16)
-        K_proj = col_dense(hist, num_tokens, token_dim, scope='K')  # (B, 6, L, 16)
-        V_proj = col_dense(hist, num_tokens,token_dim, scope='V')  # (B, 6, L, 16)
+            def history_ffn(x, num_columns, scope):
+                with tf.variable_scope(scope, reuse=tf.AUTO_REUSE):
+                    x_norm = spire_rms_norm(x, 'Input_RMSNorm')
+                    hidden = col_dense(x_norm, num_columns, ffn_hidden, 'fc1')
+                    hidden = tf.nn.leaky_relu(hidden)
+                    out = col_dense(hidden, num_columns, token_dim, 'fc2')
+                    return x + out
 
-        # 3-2. Split into attention heads
-        def split_heads(x, q_len):
-            x = tf.reshape(x, [batch_size, num_tokens, q_len, num_heads, d_head])
+            shared = history_ffn(h[:, :num_shared], num_shared, 'Shared')
+            private = h[:, num_shared:]
+            private_live = history_ffn(private, num_private, 'Live_Private')
+            private_photo = history_ffn(private, num_private, 'Photo_Private')
+            live_f = tf.cast(tf.equal(all_types, 0), private.dtype)[:, None, :, None]
+            photo_f = tf.cast(tf.equal(all_types, 1), private.dtype)[:, None, :, None]
+            private = private_live * live_f + private_photo * photo_f
+            refined = tf.concat([shared, private], axis=1)  # (B, 6, L, 16)
+            refined *= tf.cast(all_mask, refined.dtype)[:, None, :, None]
+
+        # Eq. (14): shared queries access all valid history; private queries
+        # access only their own sequence (k), not the candidate's scenario.
+        valid = tf.cast(all_mask, tf.bool)
+        shared_mask = tf.tile(valid[:, None, None, :],
+                              [1, num_shared, num_sequences, 1])
+        seq_ids = tf.reshape(tf.range(num_sequences, dtype=all_types.dtype),
+                             [1, num_sequences, 1])
+        same_type = tf.equal(all_types[:, None, :], seq_ids)  # (B, 2, L)
+        private_mask = tf.logical_and(same_type, valid[:, None, :])
+        private_mask = tf.tile(private_mask[:, None, :, :], [1, num_private, 1, 1])
+        kv_mask = tf.concat([shared_mask, private_mask], axis=1)  # (B, 6, 2, L)
+
+        # Eq. (13): parallel cross-attention for the two sets of query tokens.
+        q = tf.transpose(query_tokens, [0, 2, 1, 3])  # (B, 6, 2, 16)
+        q_norm = spire_rms_norm(q, 'Query_Input_RMSNorm')
+        hist_norm = spire_rms_norm(refined, 'History_Input_RMSNorm')
+        Q = col_dense(q_norm, num_tokens, token_dim, scope='Q')
+        K = col_dense(hist_norm, num_tokens, token_dim, scope='K')
+        V = col_dense(hist_norm, num_tokens, token_dim, scope='V')
+
+        def split_heads(x, length):
+            x = tf.reshape(x, [batch_size, num_tokens, length, num_heads, d_head])
             return tf.transpose(x, [0, 1, 3, 2, 4])
 
-        Q_h = split_heads(Q_proj, 1) # (B, 6, H, 1, d_head)
-        K_h = split_heads(K_proj, seq_len) # (B, 6, H, L, d_head)
-        V_h = split_heads(V_proj, seq_len) # (B, 6, H, L, d_head)
-
-        # 3-3. Attention scores
-        scale = d_head ** 0.5
-        scores = tf.matmul(Q_h, K_h, transpose_b=True) / scale # (B, 6, H, 1, L)
-        mask_f = tf.reshape(kv_mask, [batch_size, num_tokens, 1, 1, seq_len])
-        scores = scores + (1.0 - mask_f) * (-1e9) # mask
-        attn = tf.nn.softmax(scores, axis=-1) * mask_f # (B, 6, H, 1, L); multiply by mask_f again to handle histories with no behaviors matching the candidate type
-
-        # 3-4. Aggregate values
-        out  = tf.matmul(attn, V_h) # (B, 6, H, 1, d_head)
-
-        # 3-5. Merge attention heads
-        out = tf.transpose(out, [0, 1, 3, 2, 4]) # (B, 6, 1, H, d_head)
-        out = tf.reshape(out, [batch_size, num_tokens, token_dim])  # (B, 6, 16)
-
-        # 3-6. Output
-        out = row_dense(out, num_tokens, token_dim, use_bias=False, scope='O') # Projection
-        out = out + query_tokens # Residual connection (B, 6, 16)
-
-    total_feature_dict["query_tokens"] = out # (B, 6, 16)
-    return total_feature_dict
-
-def token_wise_ffn(config, total_feature_dict, cand_carrier_type, is_training=True):
-    # 0. Inputs
-    query_tokens = total_feature_dict["query_tokens"]  # (B, 6, 16)
-    cand_type_emb = total_feature_dict["cand_type_emb"]  # (B, 16)
-    batch_size = tf.shape(query_tokens)[0]
-
-    # 1. Parameter settings
-    num_tokens, num_shared, token_dim = 6, 3, 16
-    ffn_hidden = 64 # FFN hidden dimension
-
-    # 2. Generate masks
-    live_mask_f  = tf.cast(tf.reshape(tf.equal(cand_carrier_type, 0), [-1, 1]), query_tokens.dtype) # (B, 1)
-    photo_mask_f = tf.cast(tf.reshape(tf.equal(cand_carrier_type, 1), [-1, 1]), query_tokens.dtype) # (B, 1)
-   
-    # 3. token-wise ffn
-    with tf.variable_scope('Token_wise_FFN', reuse=tf.AUTO_REUSE):
-        def shared_ffn(x, scope):
-            d_s = token_dim # 16
-            d_h = ffn_hidden # 64
-            with tf.variable_scope(scope, reuse=tf.AUTO_REUSE):
-                # Weights
-                w_priv = tf.layers.dense(cand_type_emb, d_h, activation=tf.nn.leaky_relu, name='wgen_fc1')
-                w_priv = tf.layers.dense(w_priv, d_s * d_s, activation=tf.nn.sigmoid, name='wgen_fc2')
-                w_priv = tf.reshape(w_priv, [-1, d_s, d_s]) # Private weights (B, 16, 16)
-                w_shared = tf.get_variable('w_shared', shape=[d_s, d_s], initializer=tf.random_normal_initializer(stddev=0.02)) # Global weights
-                eta = tf.get_variable('eta', shape=[1], initializer=tf.ones_initializer())
-                w_gen = 2 * eta * (w_shared * w_priv) # Final weights
-                # Final bias
-                b_gen = tf.layers.dense(cand_type_emb, d_h, activation=tf.nn.leaky_relu, name='bgen_fc1')
-                b_gen = tf.layers.dense(b_gen, d_s, activation=None, name='bgen_fc2', kernel_initializer=tf.zeros_initializer(), bias_initializer=tf.zeros_initializer())  # (B, 16)
-                # Transformation
-                x_norm = KaiLayerNorm(x, begin_norm_axis=-1, begin_params_axis=-1, scope='Input_LayerNorm')
-                out = tf.matmul(tf.expand_dims(x_norm, axis=1), w_gen)  # (B, 1, 16)
-                out = tf.squeeze(out, axis=1) + b_gen  # (B, 16)
-                return out + x # Residual connection
-
-        def private_ffn(x, scope):
-            with tf.variable_scope(scope, reuse=tf.AUTO_REUSE):
-                x_norm = KaiLayerNorm(x, begin_norm_axis=-1, begin_params_axis=-1, scope='Input_LayerNorm')
-                h = tf.layers.dense(x_norm, ffn_hidden, activation=tf.nn.leaky_relu, name='fc1')
-                h = tf.layers.dense(h, token_dim, activation=None, name='fc2')
-                return h + x
-
-        # 3-1. reshape
-        token_list = tf.unstack(query_tokens, axis=1) # 6 tensors of shape (B, 16)
-        out_tokens = []
-
-        # 3-2. Shared tokens (0-2)
-        for i in range(num_shared):
-            out_tokens.append(shared_ffn(token_list[i], scope='shared_col_{}'.format(i)))
-        
-        # 3-3. Private tokens (3-5)
-        for i in range(num_tokens - num_shared):
-            col = token_list[i + 3]  # (B*L, 16)
-            out_live  = private_ffn(col, scope='live_private_col_{}'.format(i))
-            out_photo = private_ffn(col, scope='photo_private_col_{}'.format(i))
-            out_col = out_live * live_mask_f + out_photo * photo_mask_f
-            out_tokens.append(out_col)
-
-        # 3-4. Restore dimensions
-        out = tf.stack(out_tokens, axis=1) # Stack back to (B, 6, 16)
+        Q_h = split_heads(Q, num_sequences)  # (B, 6, H, 2, d)
+        K_h = split_heads(K, seq_len)        # (B, 6, H, L, d)
+        V_h = split_heads(V, seq_len)
+        scores = tf.matmul(Q_h, K_h, transpose_b=True) * (d_head ** -0.5)
+        # Compute the masked softmax in FP32; all-masked rows yield zero.
+        mask_f = tf.cast(kv_mask[:, :, None, :, :], tf.float32)
+        scores = tf.cast(scores, tf.float32) + (1.0 - mask_f) * (-1e9)
+        attn = tf.nn.softmax(scores, axis=-1) * mask_f
+        context = tf.matmul(tf.cast(attn, V_h.dtype), V_h)
+        context = tf.transpose(context, [0, 1, 3, 2, 4])
+        context = tf.reshape(context, [batch_size, num_tokens, num_sequences, token_dim])
+        out = col_dense(context, num_tokens, token_dim, scope='O', use_bias=False)
+        out = tf.transpose(out + q, [0, 2, 1, 3])  # (B, 2, 6, 16)
 
     total_feature_dict["query_tokens"] = out
+    return total_feature_dict
+
+
+def token_enhancing(config, total_feature_dict, is_training=True):
+    # Eq. (16)-(19): joint Self-Attention and independent token-wise FFNs.
+    query_tokens = total_feature_dict["query_tokens"]   # (B, 2, 6, 16)
+    non_seq_tokens = total_feature_dict["non_seq_tokens"] # (B, 2, 16)
+    batch_size = tf.shape(query_tokens)[0]
+    num_sequences, num_tokens, num_non_seq = 2, 6, 2
+    token_dim, ffn_hidden, num_heads = 16, 64, 2
+    d_head = token_dim // num_heads
+    num_query = num_sequences * num_tokens
+    num_all = num_query + num_non_seq  # J = K*N + M = 14
+
+    with tf.variable_scope('Token_Enhancing', reuse=tf.AUTO_REUSE):
+        # Eq. (16): concatenate both target-aware query sets and non-seq tokens.
+        z = tf.concat([tf.reshape(query_tokens,
+                                 [batch_size, num_query, token_dim]),
+                       non_seq_tokens], axis=1)  # (B, 14, 16)
+
+        # Eq. (17): unrestricted multi-head self-attention across all tokens.
+        with tf.variable_scope('Self_Attention', reuse=tf.AUTO_REUSE):
+            z_norm = spire_rms_norm(z, 'Input_RMSNorm')
+            qkv = tf.layers.dense(z_norm, 3 * token_dim, name='QKV')
+            Q, K, V = tf.split(qkv, 3, axis=-1)
+
+            def split_heads(x):
+                x = tf.reshape(x, [batch_size, num_all, num_heads, d_head])
+                return tf.transpose(x, [0, 2, 1, 3])
+
+            Q_h, K_h, V_h = split_heads(Q), split_heads(K), split_heads(V)
+            scores = tf.matmul(Q_h, K_h, transpose_b=True) * (d_head ** -0.5)
+            attn = tf.nn.softmax(scores, axis=-1)
+            context = tf.matmul(attn, V_h)
+            context = tf.transpose(context, [0, 2, 1, 3])
+            context = tf.reshape(context, [batch_size, num_all, token_dim])
+            z = z + tf.layers.dense(context, token_dim, use_bias=False, name='O')
+
+        # Eq. (18): independent ordinary FFN for each of the 14 tokens.
+        with tf.variable_scope('Token_wise_FFN', reuse=tf.AUTO_REUSE):
+            z_norm = spire_rms_norm(z, 'Input_RMSNorm')
+            h = row_dense(z_norm, num_all, ffn_hidden, scope='fc1')
+            h = tf.nn.leaky_relu(h)
+            z = z + row_dense(h, num_all, token_dim, scope='fc2')
+
+    # Eq. (19): separate the enhanced query and non-sequential tokens.
+    total_feature_dict["query_tokens"] = tf.reshape(
+        z[:, :num_query], [batch_size, num_sequences, num_tokens, token_dim])
+    total_feature_dict["non_seq_tokens"] = z[:, num_query:]
+    total_feature_dict["enhanced_tokens"] = z  # (B, 14, 16), used by Final_Rep
     return total_feature_dict
